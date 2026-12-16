@@ -7,7 +7,8 @@
 安全策略（不会覆盖任何本地改动）：
   * 只同步「落后上游 (behind_by > 0) 且没有任何本地领先提交 (ahead_by == 0)」的 fork；
   * 本地有领先提交 (ahead_by > 0)、与上游分叉冲突 (409)、仓库停用、空仓库、
-    上游已删除或无权访问 -> 一律跳过并打印原因；
+    上游已删除或无权访问、仓库被 GitHub 锁定（403 Repository has been locked）
+    -> 一律跳过并打印原因；
   * 从不 force push。merge-upstream 由 GitHub 在服务端完成，
     没有本地提交时是 fast-forward，有冲突时 GitHub 直接返回 409 并保持原样。
 
@@ -202,10 +203,25 @@ def compare_refs(api, token, full, parent_full, parent_branch, default_branch):
     return data
 
 
+LOCKED_MARKER = "repository has been locked"
+LOCKED_REASON = "仓库已被 GitHub 锁定，无法写入"
+
+
+def locked_error(err):
+    """仓库被 GitHub 锁定（403 Repository has been locked）。
+
+    锁定是 GitHub 对仓库本身施加的限制（如违反条款被冻结），不是 token 权限问题：
+    任何写入都会被同样拒绝，重试或换 token 都无效，因此按「跳过」处理，不计失败。
+    """
+    return err.status == 403 and LOCKED_MARKER in (err.message or "").lower()
+
+
 def merge_error_reason(err):
     """把 merge-upstream 的失败翻译成能直接照做的中文说明。"""
     message = err.message or ""
     lowered = message.lower()
+    if locked_error(err):
+        return "%s（%s）" % (LOCKED_REASON, message)
     if err.status == 422 and "workflows" in lowered:
         return (
             "上游改动了 .github/workflows/*，当前 token 没有 workflow 权限，GitHub 拒绝写入"
@@ -373,6 +389,11 @@ def sync_account(api, token, login, args, me):
                 acc.skipped += 1
                 acc.skipped_rows.append((full, "合并冲突（GitHub 返回 409，仓库保持原样）"))
                 _say("%s ~ 跳过：合并冲突，仓库保持原样" % prefix)
+            elif locked_error(err):
+                # 仓库被 GitHub 锁定：写不进去，但也不是缺权限，按跳过处理
+                acc.skipped += 1
+                acc.skipped_rows.append((full, LOCKED_REASON))
+                _say("%s ~ 跳过：%s" % (prefix, LOCKED_REASON))
             else:
                 reason = merge_error_reason(err)
                 acc.failed += 1
