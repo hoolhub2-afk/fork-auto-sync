@@ -1,0 +1,100 @@
+name: Sync forks
+
+# 每 6 小时（UTC 的 0/6/12/18 点）自动同步一次，随时也能手动触发。
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      users:
+        description: '要同步的账号（逗号分隔；留空 = token 所属账号）'
+        required: false
+        default: ''
+      users2:
+        description: '第二个账号（只有配置了 SYNC_TOKEN_2 才生效）'
+        required: false
+        default: 'IIXINGCHEN'
+      dry_run:
+        description: '只检查不合并（dry-run）'
+        type: boolean
+        required: false
+        default: false
+
+# 这里的 GITHUB_TOKEN 只用来 checkout 本仓库，所以给最小权限（只读）。
+# 真正的跨仓库同步由下面的 SYNC_TOKEN（你自己的 PAT）完成 ——
+# 默认 GITHUB_TOKEN 的作用域只有当前仓库，碰不到别的 fork，具体见 README。
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-forks
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: 同步 fork（主账号）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 拉取本仓库
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 检查 SYNC_TOKEN 是否已配置
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::error::未配置 SYNC_TOKEN。请到 Settings → Secrets and variables → Actions → New repository secret，名字填 SYNC_TOKEN，值为带 repo 权限（经典 PAT）或 Contents: Read and write（细粒度 PAT）的令牌。详见 README。"
+            exit 1
+          fi
+          echo "SYNC_TOKEN 已配置（值不会打印）。"
+
+      - name: 同步 fork 到上游最新版本
+        env:
+          # 脚本读 GITHUB_TOKEN / GH_TOKEN，这里都指向你自己的 PAT
+          GITHUB_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          GITHUB_USERS: ${{ inputs.users }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -o pipefail
+          ARGS=""
+          if [ "$DRY_RUN" = "true" ]; then ARGS="--dry-run"; fi
+          python3 sync_forks.py $ARGS --delay 0.5 | tee sync.log
+
+  # 可选：第二个账号。只有配置了 SYNC_TOKEN_2 才会真正执行，否则自动跳过。
+  # PAT 只能代表它所属的账号，所以 IIXINGCHEN 的 fork 必须用 IIXINGCHEN 名下的 PAT。
+  sync-second-account:
+    name: 同步 fork（第二账号，可选）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 拉取本仓库
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 同步第二个账号（未配置 SYNC_TOKEN_2 时跳过）
+        env:
+          GITHUB_TOKEN: ${{ secrets.SYNC_TOKEN_2 }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN_2 }}
+          USERS2: ${{ inputs.users2 }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -o pipefail
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "未配置 SYNC_TOKEN_2，跳过第二账号同步。"
+            exit 0
+          fi
+          ARGS=""
+          if [ "$DRY_RUN" = "true" ]; then ARGS="--dry-run"; fi
+          # 没传 users2 时默认同步 IIXINGCHEN
+          python3 sync_forks.py --users "${USERS2:-IIXINGCHEN}" $ARGS --delay 0.5 | tee sync-second.log
